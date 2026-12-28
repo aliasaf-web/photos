@@ -1,0 +1,213 @@
+"""GTK 4 + libadwaita desktop window for the photo library."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import sys
+import threading
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk, GdkPixbuf  # noqa: E402
+
+from photos import __version__, library  # noqa: E402
+
+APP_ID = "org.local.Photos"
+THUMB_SIZE = 240
+
+
+def thumb_cache_dir() -> Path:
+    base = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
+    path = Path(base) / "photos" / "thumbs"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def thumbnail_for(path: str) -> str | None:
+    """Return a cached JPEG thumbnail for ``path``, creating it if needed."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    key = hashlib.sha1(f"{path}|{st.st_size}|{st.st_mtime}".encode()).hexdigest()
+    out = thumb_cache_dir() / f"{key}.jpg"
+    if out.exists():
+        return str(out)
+    try:
+        pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, THUMB_SIZE, THUMB_SIZE, True)
+        pixbuf.savev(str(out), "jpeg", ["quality"], ["85"])
+    except GLib.Error:
+        return None  # unreadable or unsupported image
+    return str(out)
+
+
+class ViewerWindow(Adw.Window):
+    """Shows one photo large. Left/Right move, Escape closes."""
+
+    def __init__(self, parent: Gtk.Window, paths: list[str], index: int):
+        super().__init__(transient_for=parent, modal=False, default_width=1000, default_height=720)
+        self.paths = paths
+        self.index = index
+
+        self.picture = Gtk.Picture(content_fit=Gtk.ContentFit.CONTAIN, hexpand=True, vexpand=True)
+        self.title_widget = Adw.WindowTitle(title="", subtitle="")
+
+        header = Adw.HeaderBar()
+        header.set_title_widget(self.title_widget)
+
+        view = Adw.ToolbarView()
+        view.add_top_bar(header)
+        view.set_content(self.picture)
+        self.set_content(view)
+
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self._on_key)
+        self.add_controller(keys)
+
+        self._show()
+
+    def _show(self):
+        path = self.paths[self.index]
+        self.picture.set_filename(path)
+        name = Path(path).name
+        self.title_widget.set_title(name)
+        self.title_widget.set_subtitle(f"{self.index + 1} of {len(self.paths)}")
+        self.set_title(name)
+
+    def _on_key(self, _ctrl, keyval, _keycode, _state):
+        if keyval == Gdk.KEY_Escape:
+            self.close()
+            return True
+        if keyval == Gdk.KEY_Right and self.index < len(self.paths) - 1:
+            self.index += 1
+            self._show()
+            return True
+        if keyval == Gdk.KEY_Left and self.index > 0:
+            self.index -= 1
+            self._show()
+            return True
+        return False
+
+
+class MainWindow(Adw.ApplicationWindow):
+    def __init__(self, app: Adw.Application):
+        super().__init__(application=app, title="Photos", default_width=1100, default_height=760)
+        self.pictures_dir = library.default_pictures_dir()
+        self.db = library.open_db(library.default_db_path())  # main-thread connection (reads)
+        self.paths: list[str] = []
+        self.scanning = False
+
+        self.store = Gio.ListStore(item_type=Gtk.StringObject)
+        factory = Gtk.SignalListItemFactory()
+        factory.connect("setup", self._on_setup)
+        factory.connect("bind", self._on_bind)
+        self.grid = Gtk.GridView(model=Gtk.NoSelection(model=self.store), factory=factory,
+                                 max_columns=20, min_columns=2, single_click_activate=False)
+        self.grid.connect("activate", self._on_activate)
+
+        scroller = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True)
+        scroller.set_child(self.grid)
+
+        self.empty = Adw.StatusPage(icon_name="image-x-generic-symbolic",
+                                    title="No photos yet",
+                                    description=f"Put pictures in {self.pictures_dir} and press Refresh.")
+
+        self.stack = Gtk.Stack()
+        self.stack.add_named(scroller, "grid")
+        self.stack.add_named(self.empty, "empty")
+
+        self.spinner = Gtk.Spinner()
+        self.refresh_button = Gtk.Button(icon_name="view-refresh-symbolic",
+                                         tooltip_text="Scan Pictures folder again")
+        self.refresh_button.connect("clicked", lambda *_: self.rescan())
+
+        header = Adw.HeaderBar()
+        header.pack_start(self.refresh_button)
+        header.pack_end(self.spinner)
+        self.window_title = Adw.WindowTitle(title="Photos", subtitle="")
+        header.set_title_widget(self.window_title)
+
+        view = Adw.ToolbarView()
+        view.add_top_bar(header)
+        view.set_content(self.stack)
+        self.set_content(view)
+
+        self._reload()
+        self.rescan()
+
+    # --- grid cells -------------------------------------------------------
+    def _on_setup(self, _factory, item):
+        pic = Gtk.Picture(content_fit=Gtk.ContentFit.COVER)
+        pic.set_size_request(160, 160)
+        pic.add_css_class("card")
+        item.set_child(pic)
+
+    def _on_bind(self, _factory, item):
+        path = item.get_item().get_string()
+        pic = item.get_child()
+        pic.set_tooltip_text(Path(path).name)
+        thumb = thumbnail_for(path)
+        pic.set_filename(thumb)
+
+    def _on_activate(self, _grid, position):
+        if 0 <= position < len(self.paths):
+            ViewerWindow(self, self.paths, position).present()
+
+    # --- data -------------------------------------------------------------
+    def _reload(self):
+        self.paths = library.list_photos(self.db)
+        self.store.remove_all()
+        for p in self.paths:
+            self.store.append(Gtk.StringObject.new(p))
+        n = len(self.paths)
+        self.window_title.set_subtitle(f"{n} photo{'s' if n != 1 else ''}")
+        self.stack.set_visible_child_name("grid" if n else "empty")
+
+    def rescan(self):
+        if self.scanning:
+            return
+        self.scanning = True
+        self.spinner.start()
+        self.refresh_button.set_sensitive(False)
+
+        def work():
+            # SQLite connections must not cross threads, so the worker opens its own.
+            try:
+                conn = library.open_db(library.default_db_path())
+                try:
+                    library.sync_library(conn, self.pictures_dir)
+                finally:
+                    conn.close()
+            except Exception as exc:  # keep the window usable whatever happens
+                print(f"photos: scan failed: {exc}", file=sys.stderr)
+            GLib.idle_add(self._scan_done)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _scan_done(self):
+        self.scanning = False
+        self.spinner.stop()
+        self.refresh_button.set_sensitive(True)
+        self._reload()
+        return GLib.SOURCE_REMOVE
+
+
+class PhotosApplication(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+        self.set_version(__version__)
+
+    def do_activate(self):
+        win = self.props.active_window
+        if win is None:
+            win = MainWindow(self)
+        win.present()
+
+
+def run(argv: list[str] | None = None) -> int:
+    return PhotosApplication().run(argv if argv is not None else sys.argv)

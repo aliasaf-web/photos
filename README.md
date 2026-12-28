@@ -1,1 +1,56 @@
-# photos
+# Photos
+
+A simple, local desktop photo viewer for Debian 13 (trixie) and the
+[Tessera](https://github.com/aliasaf-web/tessera) desktop.
+
+- Shows every picture in `~/Pictures` (including sub-folders) as a thumbnail grid.
+- Click a picture to see it large. Left/Right arrows move between photos, Escape closes.
+- Keeps a local index in a SQLite database: `~/.local/share/photos/photos.db`.
+- Thumbnails are cached in `~/.cache/photos/thumbs`.
+- No internet access, no cloud, no accounts.
+
+Built with Python, GTK 4 and libadwaita, like Tessera's own apps.
+
+## Install on Debian 13
+
+```sh
+sudo apt install python3-gi gir1.2-gtk-4.0 gir1.2-adw-1
+git clone https://github.com/aliasaf-web/photos.git ~/photos
+```
+
+Run it:
+
+```sh
+~/photos/bin/photos
+```
+
+Optional app-menu entry (edit the `Exec=` path first if you cloned somewhere else):
+
+```sh
+cp ~/photos/data/org.local.Photos.desktop ~/.local/share/applications/
+```
+
+## Using it
+
+- Put pictures in `~/Pictures`. The app scans it on start-up.
+- Press the refresh button (top left) after adding or removing photos.
+- Supported formats: JPEG, PNG, GIF, BMP, WebP, TIFF (whatever GdkPixbuf can read).
+  iPhone HEIC files are not supported yet.
+
+## Tests
+
+The database and scanning code has no GUI dependency:
+
+```sh
+python3 -m unittest discover -s tests -t .
+```
+
+## Layout
+
+| Path | What it is |
+| --- | --- |
+| `photos/library.py` | SQLite index: schema, migrations, folder scan |
+| `photos/app.py` | GTK 4 + libadwaita window and photo viewer |
+| `bin/photos` | Launcher |
+| `data/org.local.Photos.desktop` | Desktop entry |
+| `tests/test_library.py` | Tests for the index |
