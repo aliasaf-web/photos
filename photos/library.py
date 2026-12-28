@@ -7,13 +7,14 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import time
 from pathlib import Path
 
 IMAGE_EXTENSIONS = {
     ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".tif", ".tiff",
 }
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 def default_db_path() -> Path:
@@ -23,7 +24,7 @@ def default_db_path() -> Path:
 
 
 def default_pictures_dir() -> Path:
-    """~/Pictures, the folder the app scans."""
+    """~/Pictures, always included in the library."""
     return Path.home() / "Pictures"
 
 
@@ -46,9 +47,9 @@ def migrate(conn: sqlite3.Connection) -> None:
     version = conn.execute("PRAGMA user_version").fetchone()[0]
     if version >= SCHEMA_VERSION:
         return
-    if version < 1:
-        conn.execute("BEGIN IMMEDIATE")
-        try:
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if version < 1:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS photos (
@@ -65,11 +66,19 @@ def migrate(conn: sqlite3.Connection) -> None:
                 "CREATE INDEX IF NOT EXISTS photos_modified "
                 "ON photos(modified_at DESC, name)"
             )
-            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
+        if version < 2:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS folders (
+                    path TEXT PRIMARY KEY
+                ) STRICT
+                """
+            )
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
 
 
 def sync_library(conn: sqlite3.Connection, root: str | os.PathLike) -> dict:
@@ -79,8 +88,6 @@ def sync_library(conn: sqlite3.Connection, root: str | os.PathLike) -> dict:
     updated, and index rows for files that no longer exist under ``root``
     are removed. Returns counts of what changed.
     """
-    import time
-
     root_path = Path(root).expanduser()
     counts = {"added": 0, "updated": 0, "removed": 0, "total": 0}
     if not root_path.is_dir():
@@ -146,3 +153,64 @@ def list_photos(conn: sqlite3.Connection) -> list[str]:
         "SELECT path FROM photos ORDER BY modified_at DESC, name COLLATE NOCASE"
     )
     return [r["path"] for r in rows]
+
+
+def list_folders(conn: sqlite3.Connection) -> list[str]:
+    """Extra folders the user added (Pictures is not listed here)."""
+    return [r["path"] for r in conn.execute("SELECT path FROM folders ORDER BY path COLLATE NOCASE")]
+
+
+def scan_roots(conn: sqlite3.Connection) -> list[str]:
+    """Every folder the library should scan: Pictures plus the user's extras."""
+    roots = [str(default_pictures_dir())]
+    roots += [p for p in list_folders(conn) if p not in roots]
+    return roots
+
+
+def _normalise(path: str | os.PathLike) -> str:
+    return str(Path(path).expanduser().resolve())
+
+
+def _is_inside(path: str, folder: str) -> bool:
+    return path == folder or path.startswith(folder.rstrip(os.sep) + os.sep)
+
+
+def add_folder(conn: sqlite3.Connection, path: str | os.PathLike) -> bool:
+    """Add an extra folder. Returns False if it is already covered by Pictures or the list."""
+    folder = _normalise(path)
+    if _is_inside(folder, _normalise(default_pictures_dir())):
+        return False
+    if folder in list_folders(conn):
+        return False
+    conn.execute("INSERT INTO folders (path) VALUES (?)", (folder,))
+    conn.commit()
+    return True
+
+
+def remove_folder(conn: sqlite3.Connection, path: str | os.PathLike) -> None:
+    """Remove an extra folder and drop its photos from the index (files are untouched)."""
+    folder = _normalise(path)
+    conn.execute("DELETE FROM folders WHERE path = ?", (folder,))
+    conn.execute(
+        "DELETE FROM photos WHERE substr(path, 1, ?) = ?",
+        (len(folder.rstrip(os.sep) + os.sep), folder.rstrip(os.sep) + os.sep),
+    )
+    conn.commit()
+
+
+def images_in_folder(folder: str | os.PathLike) -> list[str]:
+    """Image files directly in ``folder``, sorted by name (case-insensitive)."""
+    folder = Path(folder)
+    if not folder.is_dir():
+        return []
+    names = [
+        f.name for f in folder.iterdir()
+        if f.is_file() and f.suffix.lower() in IMAGE_EXTENSIONS and not f.name.startswith(".")
+    ]
+    return [str(folder / n) for n in sorted(names, key=str.lower)]
+
+
+def forget_photo(conn: sqlite3.Connection, path: str | os.PathLike) -> None:
+    """Remove one photo from the index (the file itself is handled elsewhere)."""
+    conn.execute("DELETE FROM photos WHERE path = ?", (str(path),))
+    conn.commit()

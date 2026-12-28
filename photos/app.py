@@ -46,11 +46,34 @@ def thumbnail_for(path: str) -> str | None:
     return str(out)
 
 
+def confirm_trash(parent: Gtk.Widget, name: str, on_yes) -> None:
+    """Ask before moving a photo to the Trash. ``on_yes`` runs only on confirmation."""
+    dlg = Adw.AlertDialog(
+        heading=f"Move “{name}” to Trash?",
+        body="You can restore it from the Trash folder.",
+    )
+    dlg.add_response("cancel", "Cancel")
+    dlg.add_response("trash", "Move to Trash")
+    dlg.set_response_appearance("trash", Adw.ResponseAppearance.DESTRUCTIVE)
+    dlg.set_default_response("cancel")
+    dlg.set_close_response("cancel")
+
+    def on_response(_dialog, response):
+        if response == "trash":
+            on_yes()
+
+    dlg.connect("response", on_response)
+    dlg.present(parent)
+
+
 class ViewerWindow(Adw.Window):
     """Shows one photo large. Left/Right move, Escape closes."""
 
-    def __init__(self, parent: Gtk.Window, paths: list[str], index: int):
-        super().__init__(transient_for=parent, modal=False, default_width=1000, default_height=720)
+    def __init__(self, app: Adw.Application, paths: list[str], index: int):
+        super().__init__(application=app, default_width=1000, default_height=720)
+        parent = app.props.active_window
+        if isinstance(parent, MainWindow):
+            self.set_transient_for(parent)
         self.paths = paths
         self.index = index
 
@@ -59,6 +82,10 @@ class ViewerWindow(Adw.Window):
 
         header = Adw.HeaderBar()
         header.set_title_widget(self.title_widget)
+        trash = Gtk.Button(icon_name="user-trash-symbolic", tooltip_text="Move to Trash")
+        trash.add_css_class("flat")
+        trash.connect("clicked", lambda *_: self._confirm_trash())
+        header.pack_end(trash)
 
         view = Adw.ToolbarView()
         view.add_top_bar(header)
@@ -70,6 +97,7 @@ class ViewerWindow(Adw.Window):
         self.add_controller(keys)
 
         self._show()
+        self.maximize()
 
     def _show(self):
         path = self.paths[self.index]
@@ -79,9 +107,26 @@ class ViewerWindow(Adw.Window):
         self.title_widget.set_subtitle(f"{self.index + 1} of {len(self.paths)}")
         self.set_title(name)
 
+    def _confirm_trash(self):
+        path = self.paths[self.index]
+        confirm_trash(self, Path(path).name, lambda: self._trashed(path))
+
+    def _trashed(self, path):
+        if not self.get_application().trash_photo(path, self):
+            return
+        self.paths.remove(path)
+        if not self.paths:
+            self.close()
+            return
+        self.index = min(self.index, len(self.paths) - 1)
+        self._show()
+
     def _on_key(self, _ctrl, keyval, _keycode, _state):
         if keyval == Gdk.KEY_Escape:
             self.close()
+            return True
+        if keyval == Gdk.KEY_Delete:
+            self._confirm_trash()
             return True
         if keyval == Gdk.KEY_Right and self.index < len(self.paths) - 1:
             self.index += 1
@@ -107,7 +152,7 @@ class MainWindow(Adw.ApplicationWindow):
         factory.connect("setup", self._on_setup)
         factory.connect("bind", self._on_bind)
         self.grid = Gtk.GridView(model=Gtk.NoSelection(model=self.store), factory=factory,
-                                 max_columns=20, min_columns=2, single_click_activate=False)
+                                 max_columns=20, min_columns=2, single_click_activate=True)
         self.grid.connect("activate", self._on_activate)
 
         scroller = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True)
@@ -125,16 +170,22 @@ class MainWindow(Adw.ApplicationWindow):
         self.refresh_button = Gtk.Button(icon_name="view-refresh-symbolic",
                                          tooltip_text="Scan Pictures folder again")
         self.refresh_button.connect("clicked", lambda *_: self.rescan())
+        self.folders_button = Gtk.Button(icon_name="folder-symbolic",
+                                         tooltip_text="Choose which folders to show")
+        self.folders_button.connect("clicked", lambda *_: self.show_folders())
 
         header = Adw.HeaderBar()
         header.pack_start(self.refresh_button)
+        header.pack_start(self.folders_button)
         header.pack_end(self.spinner)
         self.window_title = Adw.WindowTitle(title="Photos", subtitle="")
         header.set_title_widget(self.window_title)
 
+        self.toasts = Adw.ToastOverlay()
+        self.toasts.set_child(self.stack)
         view = Adw.ToolbarView()
         view.add_top_bar(header)
-        view.set_content(self.stack)
+        view.set_content(self.toasts)
         self.set_content(view)
 
         self._reload()
@@ -145,18 +196,48 @@ class MainWindow(Adw.ApplicationWindow):
         pic = Gtk.Picture(content_fit=Gtk.ContentFit.COVER)
         pic.set_size_request(160, 160)
         pic.add_css_class("card")
+
+        # Right-click menu, hidden until used.
+        menu = Gtk.Popover()
+        menu.set_parent(pic)
+        trash_btn = Gtk.Button(label="Move to Trash")
+        trash_btn.add_css_class("flat")
+        menu.set_child(trash_btn)
+
+        def ask(*_):
+            menu.popdown()
+            self._confirm_trash_path(pic._path)
+
+        trash_btn.connect("clicked", ask)
+        pic._menu = menu
+        pic._path = ""
+
+        click = Gtk.GestureClick(button=3)
+        click.connect("pressed", lambda *_: pic._menu.popup())
+        pic.add_controller(click)
         item.set_child(pic)
 
     def _on_bind(self, _factory, item):
         path = item.get_item().get_string()
         pic = item.get_child()
+        pic._path = path
         pic.set_tooltip_text(Path(path).name)
         thumb = thumbnail_for(path)
         pic.set_filename(thumb)
 
+    def open_file(self, path: str):
+        """Open one picture in the viewer, with its folder's pictures to browse."""
+        images = library.images_in_folder(os.path.dirname(path))
+        if path not in images:
+            images.append(path)
+        ViewerWindow(self.get_application(), images, images.index(path)).present()
+
+    def _confirm_trash_path(self, path):
+        confirm_trash(self, Path(path).name, lambda: self.get_application().trash_photo(path, self))
+
     def _on_activate(self, _grid, position):
         if 0 <= position < len(self.paths):
-            ViewerWindow(self, self.paths, position).present()
+            ViewerWindow(self.get_application(), self.paths, position).present()
 
     # --- data -------------------------------------------------------------
     def _reload(self):
@@ -180,7 +261,8 @@ class MainWindow(Adw.ApplicationWindow):
             try:
                 conn = library.open_db(library.default_db_path())
                 try:
-                    library.sync_library(conn, self.pictures_dir)
+                    for root in library.scan_roots(conn):
+                        library.sync_library(conn, root)
                 finally:
                     conn.close()
             except Exception as exc:  # keep the window usable whatever happens
@@ -188,6 +270,58 @@ class MainWindow(Adw.ApplicationWindow):
             GLib.idle_add(self._scan_done)
 
         threading.Thread(target=work, daemon=True).start()
+
+    # --- folder choice ----------------------------------------------------
+    def show_folders(self, dialog_to_replace: Adw.PreferencesDialog | None = None):
+        if dialog_to_replace is not None:
+            dialog_to_replace.close()
+        dlg = Adw.PreferencesDialog(title="Folders")
+        page = Adw.PreferencesPage()
+        group = Adw.PreferencesGroup(
+            title="Folders shown in Photos",
+            description="Pictures is always included. Folders inside Pictures are already shown.",
+        )
+        add = Gtk.Button(label="Add folder…", valign=Gtk.Align.CENTER)
+        add.add_css_class("suggested-action")
+        add.connect("clicked", lambda *_: self._choose_folder(dlg))
+        group.set_header_suffix(add)
+
+        group.add(Adw.ActionRow(title=str(self.pictures_dir), subtitle="Always included"))
+        for path in library.list_folders(self.db):
+            row = Adw.ActionRow(title=path)
+            remove = Gtk.Button(icon_name="user-trash-symbolic", valign=Gtk.Align.CENTER,
+                                tooltip_text="Stop showing this folder")
+            remove.add_css_class("flat")
+            remove.connect("clicked", lambda _b, p=path: self._remove_folder(dlg, p))
+            row.add_suffix(remove)
+            group.add(row)
+
+        page.add(group)
+        dlg.add(page)
+        dlg.present(self)
+
+    def _choose_folder(self, dlg):
+        chooser = Gtk.FileDialog(title="Choose a folder with pictures")
+
+        def done(_dialog, result):
+            try:
+                folder = chooser.select_folder_finish(result)
+            except GLib.Error:
+                return  # cancelled
+            path = folder.get_path()
+            if path and library.add_folder(self.db, path):
+                self.rescan()
+                self.show_folders(dlg)
+            else:
+                self.toasts.add_toast(Adw.Toast(
+                    title="That folder is already shown, or it is inside Pictures."))
+
+        chooser.select_folder(self, None, done)
+
+    def _remove_folder(self, dlg, path):
+        library.remove_folder(self.db, path)
+        self._reload()
+        self.show_folders(dlg)
 
     def _scan_done(self):
         self.scanning = False
@@ -199,14 +333,54 @@ class MainWindow(Adw.ApplicationWindow):
 
 class PhotosApplication(Adw.Application):
     def __init__(self):
-        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.HANDLES_OPEN)
         self.set_version(__version__)
 
+    def _find_main_window(self) -> "MainWindow | None":
+        for win in self.get_windows():
+            if isinstance(win, MainWindow):
+                return win
+        return None
+
+    def trash_photo(self, path: str, parent: Gtk.Widget) -> bool:
+        """Move a photo to the Trash, drop it from the index, refresh the grid."""
+        try:
+            Gio.File.new_for_path(path).trash(None)
+        except GLib.Error as exc:
+            err = Adw.AlertDialog(heading="Could not move photo to Trash", body=str(exc.message))
+            err.add_response("ok", "OK")
+            err.present(parent)
+            return False
+        conn = library.open_db(library.default_db_path())
+        try:
+            library.forget_photo(conn, path)
+        finally:
+            conn.close()
+        main = self._find_main_window()
+        if main is not None:
+            main._reload()
+        return True
+
     def do_activate(self):
-        win = self.props.active_window
+        """Started from the app menu: show the library grid."""
+        win = self._find_main_window()
         if win is None:
             win = MainWindow(self)
         win.present()
+
+    def do_open(self, files, n_files, _hint):
+        """Started from the file manager: show only the picture, not the grid."""
+        for gfile in files[:1]:
+            path = gfile.get_path()
+            if path:
+                main = self._find_main_window()
+                if main is not None:
+                    main.open_file(path)
+                else:
+                    images = library.images_in_folder(os.path.dirname(path))
+                    if path not in images:
+                        images.append(path)
+                    ViewerWindow(self, images, images.index(path)).present()
 
 
 def run(argv: list[str] | None = None) -> int:
