@@ -29,10 +29,10 @@ Run it:
 ~/photos/bin/photos
 ```
 
-Optional app-menu entry (edit the `Exec=` path first if you cloned somewhere else):
+Optional app-menu entry (works from wherever you cloned the folder):
 
 ```sh
-cp ~/photos/data/org.local.Photos.desktop ~/.local/share/applications/
+sh ~/photos/install-desktop.sh
 ```
 
 ## Using it
@@ -57,5 +57,6 @@ python3 -m unittest discover -s tests -t .
 | `photos/library.py` | SQLite index: schema, migrations, folder scan |
 | `photos/app.py` | GTK 4 + libadwaita window and photo viewer |
 | `bin/photos` | Launcher |
-| `data/org.local.Photos.desktop` | Desktop entry |
+| `data/org.local.Photos.desktop.in` | Desktop entry template |
+| `install-desktop.sh` | Adds Photos to the app menu for your user |
 | `tests/test_library.py` | Tests for the index |

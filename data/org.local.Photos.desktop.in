@@ -2,7 +2,7 @@
 Type=Application
 Name=Photos
 Comment=View the pictures in your Pictures folder
-Exec=/home/user/photos/bin/photos
+Exec=@PHOTOS_BIN@
 Icon=image-x-generic
 Terminal=false
 Categories=Graphics;Viewer;GTK;
