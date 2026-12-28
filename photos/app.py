@@ -129,16 +129,22 @@ class MainWindow(Adw.ApplicationWindow):
         self.refresh_button = Gtk.Button(icon_name="view-refresh-symbolic",
                                          tooltip_text="Scan Pictures folder again")
         self.refresh_button.connect("clicked", lambda *_: self.rescan())
+        self.folders_button = Gtk.Button(icon_name="folder-symbolic",
+                                         tooltip_text="Choose which folders to show")
+        self.folders_button.connect("clicked", lambda *_: self.show_folders())
 
         header = Adw.HeaderBar()
         header.pack_start(self.refresh_button)
+        header.pack_start(self.folders_button)
         header.pack_end(self.spinner)
         self.window_title = Adw.WindowTitle(title="Photos", subtitle="")
         header.set_title_widget(self.window_title)
 
+        self.toasts = Adw.ToastOverlay()
+        self.toasts.set_child(self.stack)
         view = Adw.ToolbarView()
         view.add_top_bar(header)
-        view.set_content(self.stack)
+        view.set_content(self.toasts)
         self.set_content(view)
 
         self._reload()
@@ -191,7 +197,8 @@ class MainWindow(Adw.ApplicationWindow):
             try:
                 conn = library.open_db(library.default_db_path())
                 try:
-                    library.sync_library(conn, self.pictures_dir)
+                    for root in library.scan_roots(conn):
+                        library.sync_library(conn, root)
                 finally:
                     conn.close()
             except Exception as exc:  # keep the window usable whatever happens
@@ -199,6 +206,58 @@ class MainWindow(Adw.ApplicationWindow):
             GLib.idle_add(self._scan_done)
 
         threading.Thread(target=work, daemon=True).start()
+
+    # --- folder choice ----------------------------------------------------
+    def show_folders(self, dialog_to_replace: Adw.PreferencesDialog | None = None):
+        if dialog_to_replace is not None:
+            dialog_to_replace.close()
+        dlg = Adw.PreferencesDialog(title="Folders")
+        page = Adw.PreferencesPage()
+        group = Adw.PreferencesGroup(
+            title="Folders shown in Photos",
+            description="Pictures is always included. Folders inside Pictures are already shown.",
+        )
+        add = Gtk.Button(label="Add folder…", valign=Gtk.Align.CENTER)
+        add.add_css_class("suggested-action")
+        add.connect("clicked", lambda *_: self._choose_folder(dlg))
+        group.set_header_suffix(add)
+
+        group.add(Adw.ActionRow(title=str(self.pictures_dir), subtitle="Always included"))
+        for path in library.list_folders(self.db):
+            row = Adw.ActionRow(title=path)
+            remove = Gtk.Button(icon_name="user-trash-symbolic", valign=Gtk.Align.CENTER,
+                                tooltip_text="Stop showing this folder")
+            remove.add_css_class("flat")
+            remove.connect("clicked", lambda _b, p=path: self._remove_folder(dlg, p))
+            row.add_suffix(remove)
+            group.add(row)
+
+        page.add(group)
+        dlg.add(page)
+        dlg.present(self)
+
+    def _choose_folder(self, dlg):
+        chooser = Gtk.FileDialog(title="Choose a folder with pictures")
+
+        def done(_dialog, result):
+            try:
+                folder = chooser.select_folder_finish(result)
+            except GLib.Error:
+                return  # cancelled
+            path = folder.get_path()
+            if path and library.add_folder(self.db, path):
+                self.rescan()
+                self.show_folders(dlg)
+            else:
+                self.toasts.add_toast(Adw.Toast(
+                    title="That folder is already shown, or it is inside Pictures."))
+
+        chooser.select_folder(self, None, done)
+
+    def _remove_folder(self, dlg, path):
+        library.remove_folder(self.db, path)
+        self._reload()
+        self.show_folders(dlg)
 
     def _scan_done(self):
         self.scanning = False
