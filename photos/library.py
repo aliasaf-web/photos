@@ -1,0 +1,148 @@
+"""Photo library index stored in a local SQLite database.
+
+This module has no GUI dependencies so it can be tested anywhere.
+"""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+from pathlib import Path
+
+IMAGE_EXTENSIONS = {
+    ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".tif", ".tiff",
+}
+
+SCHEMA_VERSION = 1
+
+
+def default_db_path() -> Path:
+    """~/.local/share/photos/photos.db (XDG data home)."""
+    base = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+    return Path(base) / "photos" / "photos.db"
+
+
+def default_pictures_dir() -> Path:
+    """~/Pictures, the folder the app scans."""
+    return Path.home() / "Pictures"
+
+
+def open_db(path: str | os.PathLike) -> sqlite3.Connection:
+    """Open (creating if needed) the library database and prepare it."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path, timeout=10)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 5000")
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA synchronous = NORMAL")
+    migrate(conn)
+    return conn
+
+
+def migrate(conn: sqlite3.Connection) -> None:
+    """Bring the schema up to SCHEMA_VERSION using PRAGMA user_version."""
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    if version >= SCHEMA_VERSION:
+        return
+    if version < 1:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS photos (
+                    id          INTEGER PRIMARY KEY,
+                    path        TEXT    NOT NULL UNIQUE,
+                    name        TEXT    NOT NULL,
+                    size_bytes  INTEGER NOT NULL,
+                    modified_at REAL    NOT NULL,
+                    added_at    REAL    NOT NULL
+                ) STRICT
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS photos_modified "
+                "ON photos(modified_at DESC, name)"
+            )
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
+
+def sync_library(conn: sqlite3.Connection, root: str | os.PathLike) -> dict:
+    """Scan ``root`` recursively and make the index match the folder.
+
+    New image files are added, changed ones (size or modified time) are
+    updated, and index rows for files that no longer exist under ``root``
+    are removed. Returns counts of what changed.
+    """
+    import time
+
+    root_path = Path(root).expanduser()
+    counts = {"added": 0, "updated": 0, "removed": 0, "total": 0}
+    if not root_path.is_dir():
+        # Folder missing: leave the index alone rather than wiping it.
+        counts["total"] = count_photos(conn)
+        return counts
+
+    root_str = str(root_path.resolve())
+    prefix = root_str.rstrip(os.sep) + os.sep
+    seen: set[str] = set()
+    now = time.time()
+
+    for dirpath, dirnames, filenames in os.walk(root_str):
+        # Skip hidden folders such as .thumbnails or .git.
+        dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+        for filename in filenames:
+            if Path(filename).suffix.lower() not in IMAGE_EXTENSIONS:
+                continue
+            full = os.path.join(dirpath, filename)
+            try:
+                st = os.stat(full)
+            except OSError:
+                continue  # vanished or unreadable; treat as absent
+            seen.add(full)
+            row = conn.execute(
+                "SELECT size_bytes, modified_at FROM photos WHERE path = ?",
+                (full,),
+            ).fetchone()
+            if row is None:
+                conn.execute(
+                    "INSERT INTO photos (path, name, size_bytes, modified_at, added_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (full, filename, st.st_size, st.st_mtime, now),
+                )
+                counts["added"] += 1
+            elif row["size_bytes"] != st.st_size or row["modified_at"] != st.st_mtime:
+                conn.execute(
+                    "UPDATE photos SET name = ?, size_bytes = ?, modified_at = ? "
+                    "WHERE path = ?",
+                    (filename, st.st_size, st.st_mtime, full),
+                )
+                counts["updated"] += 1
+
+    # Remove rows under this root whose files are gone.
+    existing = [r["path"] for r in conn.execute("SELECT path FROM photos")]
+    for path in existing:
+        if path.startswith(prefix) and path not in seen:
+            conn.execute("DELETE FROM photos WHERE path = ?", (path,))
+            counts["removed"] += 1
+
+    conn.commit()
+    counts["total"] = count_photos(conn)
+    return counts
+
+
+def count_photos(conn: sqlite3.Connection) -> int:
+    return conn.execute("SELECT COUNT(*) FROM photos").fetchone()[0]
+
+
+def list_photos(conn: sqlite3.Connection) -> list[str]:
+    """Paths of all indexed photos, newest first."""
+    rows = conn.execute(
+        "SELECT path FROM photos ORDER BY modified_at DESC, name COLLATE NOCASE"
+    )
+    return [r["path"] for r in rows]
