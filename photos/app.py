@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import os
 import sys
 import threading
@@ -16,26 +15,21 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk, GdkPixbuf  # noqa: E402
 
 from photos import __version__, library  # noqa: E402
+from photos.thumbs import cached_thumb, prune_thumbnails, thumb_key  # noqa: E402
+from concurrent.futures import ThreadPoolExecutor  # noqa: E402
 
 APP_ID = "org.local.Photos"
 THUMB_SIZE = 240
 
 
-def thumb_cache_dir() -> Path:
-    base = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
-    path = Path(base) / "photos" / "thumbs"
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+def make_thumbnail(path: str) -> str | None:
+    """Return the cached JPEG thumbnail for ``path``, creating it if needed.
 
-
-def thumbnail_for(path: str) -> str | None:
-    """Return a cached JPEG thumbnail for ``path``, creating it if needed."""
-    try:
-        st = os.stat(path)
-    except OSError:
+    Runs on a worker thread, so it only touches files, never widgets.
+    """
+    out = cached_thumb(path)
+    if out is None:
         return None
-    key = hashlib.sha1(f"{path}|{st.st_size}|{st.st_mtime}".encode()).hexdigest()
-    out = thumb_cache_dir() / f"{key}.jpg"
     if out.exists():
         return str(out)
     try:
@@ -166,6 +160,9 @@ class MainWindow(Adw.ApplicationWindow):
         self.stack.add_named(scroller, "grid")
         self.stack.add_named(self.empty, "empty")
 
+        self._thumb_pool = ThreadPoolExecutor(max_workers=2)
+        self._pending: set[str] = set()
+
         self.spinner = Gtk.Spinner()
         self.refresh_button = Gtk.Button(icon_name="view-refresh-symbolic",
                                          tooltip_text="Scan Pictures folder again")
@@ -222,8 +219,25 @@ class MainWindow(Adw.ApplicationWindow):
         pic = item.get_child()
         pic._path = path
         pic.set_tooltip_text(Path(path).name)
-        thumb = thumbnail_for(path)
-        pic.set_filename(thumb)
+        cached = cached_thumb(path)
+        if cached is not None and cached.exists():
+            pic.set_filename(str(cached))
+            return
+        pic.set_filename(None)
+        if path not in self._pending:
+            self._pending.add(path)
+            self._thumb_pool.submit(self._make_thumb, path, pic)
+
+    def _make_thumb(self, path, pic):
+        thumb = make_thumbnail(path)
+        GLib.idle_add(self._apply_thumb, path, pic, thumb)
+
+    def _apply_thumb(self, path, pic, thumb):
+        self._pending.discard(path)
+        # The cell may have been reused for another photo by now.
+        if thumb and getattr(pic, "_path", None) == path:
+            pic.set_filename(thumb)
+        return GLib.SOURCE_REMOVE
 
     def open_file(self, path: str):
         """Open one picture in the viewer, with its folder's pictures to browse."""
@@ -263,6 +277,8 @@ class MainWindow(Adw.ApplicationWindow):
                 try:
                     for root in library.scan_roots(conn):
                         library.sync_library(conn, root)
+                    keep = {k for k in (thumb_key(p) for p in library.list_photos(conn)) if k}
+                    prune_thumbnails(keep)
                 finally:
                     conn.close()
             except Exception as exc:  # keep the window usable whatever happens
@@ -344,6 +360,7 @@ class PhotosApplication(Adw.Application):
 
     def trash_photo(self, path: str, parent: Gtk.Widget) -> bool:
         """Move a photo to the Trash, drop it from the index, refresh the grid."""
+        thumb = cached_thumb(path)
         try:
             Gio.File.new_for_path(path).trash(None)
         except GLib.Error as exc:
@@ -351,6 +368,11 @@ class PhotosApplication(Adw.Application):
             err.add_response("ok", "OK")
             err.present(parent)
             return False
+        if thumb is not None:
+            try:
+                thumb.unlink()
+            except OSError:
+                pass
         conn = library.open_db(library.default_db_path())
         try:
             library.forget_photo(conn, path)
