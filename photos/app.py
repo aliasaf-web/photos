@@ -49,8 +49,11 @@ def thumbnail_for(path: str) -> str | None:
 class ViewerWindow(Adw.Window):
     """Shows one photo large. Left/Right move, Escape closes."""
 
-    def __init__(self, parent: Gtk.Window, paths: list[str], index: int):
-        super().__init__(transient_for=parent, modal=False, default_width=1000, default_height=720)
+    def __init__(self, app: Adw.Application, paths: list[str], index: int):
+        super().__init__(application=app, default_width=1000, default_height=720)
+        parent = app.props.active_window
+        if isinstance(parent, MainWindow):
+            self.set_transient_for(parent)
         self.paths = paths
         self.index = index
 
@@ -160,11 +163,11 @@ class MainWindow(Adw.ApplicationWindow):
         images = library.images_in_folder(os.path.dirname(path))
         if path not in images:
             images.append(path)
-        ViewerWindow(self, images, images.index(path)).present()
+        ViewerWindow(self.get_application(), images, images.index(path)).present()
 
     def _on_activate(self, _grid, position):
         if 0 <= position < len(self.paths):
-            ViewerWindow(self, self.paths, position).present()
+            ViewerWindow(self.get_application(), self.paths, position).present()
 
     # --- data -------------------------------------------------------------
     def _reload(self):
@@ -210,23 +213,32 @@ class PhotosApplication(Adw.Application):
         super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.HANDLES_OPEN)
         self.set_version(__version__)
 
-    def _main_window(self) -> "MainWindow":
-        win = self.props.active_window
-        if win is None:
-            win = MainWindow(self)
-        return win
+    def _find_main_window(self) -> "MainWindow | None":
+        for win in self.get_windows():
+            if isinstance(win, MainWindow):
+                return win
+        return None
 
     def do_activate(self):
-        self._main_window().present()
+        """Started from the app menu: show the library grid."""
+        win = self._find_main_window()
+        if win is None:
+            win = MainWindow(self)
+        win.present()
 
     def do_open(self, files, n_files, _hint):
-        """Called when a picture is opened from the file manager."""
-        win = self._main_window()
-        win.present()
+        """Started from the file manager: show only the picture, not the grid."""
         for gfile in files[:1]:
             path = gfile.get_path()
             if path:
-                win.open_file(path)
+                main = self._find_main_window()
+                if main is not None:
+                    main.open_file(path)
+                else:
+                    images = library.images_in_folder(os.path.dirname(path))
+                    if path not in images:
+                        images.append(path)
+                    ViewerWindow(self, images, images.index(path)).present()
 
 
 def run(argv: list[str] | None = None) -> int:
