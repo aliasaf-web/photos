@@ -33,10 +33,17 @@ set -e
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database -q /usr/share/applications || true
 fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+  gtk-update-icon-cache -q -t /usr/share/icons/hicolor || true
+fi
 exit 0
 SH
 chmod 755 "$stage/DEBIAN/postinst"
 cp "$here/README.md" "$stage/usr/share/doc/photos/README.md"
+
+mkdir -p "$stage/usr/share/icons/hicolor/512x512/apps"
+cp "$here/packaging/icons/org.local.Photos.png" "$stage/usr/share/icons/hicolor/512x512/apps/org.local.Photos.png"
+chmod 644 "$stage/usr/share/icons/hicolor/512x512/apps/org.local.Photos.png"
 
 cat > "$stage/DEBIAN/control" <<CTL
 Package: photos
