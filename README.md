@@ -16,7 +16,12 @@ Built with Python, GTK 4 and libadwaita, like Tessera's own apps.
 ```sh
 sudo apt install python3-gi gir1.2-gtk-4.0 gir1.2-adw-1
 git clone https://github.com/aliasaf-web/photos.git ~/photos
+cd ~/photos
+git checkout arena/149f433c-photos
 ```
+
+The app lives on the `arena/149f433c-photos` branch. A plain clone gives the
+default branch, which does not have it yet, so the `git checkout` step is needed.
 
 Run it:
 
