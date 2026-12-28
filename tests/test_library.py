@@ -145,6 +145,19 @@ class ExtraFolderTests(unittest.TestCase):
         conn.close()
 
 
+class ForgetPhotoTests(unittest.TestCase):
+    def test_forget_removes_only_that_photo(self):
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d)
+            (base / "a.jpg").write_bytes(b"x")
+            (base / "b.jpg").write_bytes(b"x")
+            conn = library.open_db(base / "photos.db")
+            library.sync_library(conn, base)
+            library.forget_photo(conn, base / "a.jpg")
+            self.assertEqual([Path(p).name for p in library.list_photos(conn)], ["b.jpg"])
+            conn.close()
+
+
 class FolderListTests(unittest.TestCase):
     def test_lists_images_sorted_and_skips_others(self):
         with tempfile.TemporaryDirectory() as d:

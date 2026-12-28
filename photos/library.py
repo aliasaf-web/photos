@@ -208,3 +208,9 @@ def images_in_folder(folder: str | os.PathLike) -> list[str]:
         if f.is_file() and f.suffix.lower() in IMAGE_EXTENSIONS and not f.name.startswith(".")
     ]
     return [str(folder / n) for n in sorted(names, key=str.lower)]
+
+
+def forget_photo(conn: sqlite3.Connection, path: str | os.PathLike) -> None:
+    """Remove one photo from the index (the file itself is handled elsewhere)."""
+    conn.execute("DELETE FROM photos WHERE path = ?", (str(path),))
+    conn.commit()

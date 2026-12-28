@@ -46,6 +46,26 @@ def thumbnail_for(path: str) -> str | None:
     return str(out)
 
 
+def confirm_trash(parent: Gtk.Widget, name: str, on_yes) -> None:
+    """Ask before moving a photo to the Trash. ``on_yes`` runs only on confirmation."""
+    dlg = Adw.AlertDialog(
+        heading=f"Move “{name}” to Trash?",
+        body="You can restore it from the Trash folder.",
+    )
+    dlg.add_response("cancel", "Cancel")
+    dlg.add_response("trash", "Move to Trash")
+    dlg.set_response_appearance("trash", Adw.ResponseAppearance.DESTRUCTIVE)
+    dlg.set_default_response("cancel")
+    dlg.set_close_response("cancel")
+
+    def on_response(_dialog, response):
+        if response == "trash":
+            on_yes()
+
+    dlg.connect("response", on_response)
+    dlg.present(parent)
+
+
 class ViewerWindow(Adw.Window):
     """Shows one photo large. Left/Right move, Escape closes."""
 
@@ -62,6 +82,10 @@ class ViewerWindow(Adw.Window):
 
         header = Adw.HeaderBar()
         header.set_title_widget(self.title_widget)
+        trash = Gtk.Button(icon_name="user-trash-symbolic", tooltip_text="Move to Trash")
+        trash.add_css_class("flat")
+        trash.connect("clicked", lambda *_: self._confirm_trash())
+        header.pack_end(trash)
 
         view = Adw.ToolbarView()
         view.add_top_bar(header)
@@ -83,9 +107,26 @@ class ViewerWindow(Adw.Window):
         self.title_widget.set_subtitle(f"{self.index + 1} of {len(self.paths)}")
         self.set_title(name)
 
+    def _confirm_trash(self):
+        path = self.paths[self.index]
+        confirm_trash(self, Path(path).name, lambda: self._trashed(path))
+
+    def _trashed(self, path):
+        if not self.get_application().trash_photo(path, self):
+            return
+        self.paths.remove(path)
+        if not self.paths:
+            self.close()
+            return
+        self.index = min(self.index, len(self.paths) - 1)
+        self._show()
+
     def _on_key(self, _ctrl, keyval, _keycode, _state):
         if keyval == Gdk.KEY_Escape:
             self.close()
+            return True
+        if keyval == Gdk.KEY_Delete:
+            self._confirm_trash()
             return True
         if keyval == Gdk.KEY_Right and self.index < len(self.paths) - 1:
             self.index += 1
@@ -155,11 +196,31 @@ class MainWindow(Adw.ApplicationWindow):
         pic = Gtk.Picture(content_fit=Gtk.ContentFit.COVER)
         pic.set_size_request(160, 160)
         pic.add_css_class("card")
+
+        # Right-click menu, hidden until used.
+        menu = Gtk.Popover()
+        menu.set_parent(pic)
+        trash_btn = Gtk.Button(label="Move to Trash")
+        trash_btn.add_css_class("flat")
+        menu.set_child(trash_btn)
+
+        def ask(*_):
+            menu.popdown()
+            self._confirm_trash_path(pic._path)
+
+        trash_btn.connect("clicked", ask)
+        pic._menu = menu
+        pic._path = ""
+
+        click = Gtk.GestureClick(button=3)
+        click.connect("pressed", lambda *_: pic._menu.popup())
+        pic.add_controller(click)
         item.set_child(pic)
 
     def _on_bind(self, _factory, item):
         path = item.get_item().get_string()
         pic = item.get_child()
+        pic._path = path
         pic.set_tooltip_text(Path(path).name)
         thumb = thumbnail_for(path)
         pic.set_filename(thumb)
@@ -170,6 +231,9 @@ class MainWindow(Adw.ApplicationWindow):
         if path not in images:
             images.append(path)
         ViewerWindow(self.get_application(), images, images.index(path)).present()
+
+    def _confirm_trash_path(self, path):
+        confirm_trash(self, Path(path).name, lambda: self.get_application().trash_photo(path, self))
 
     def _on_activate(self, _grid, position):
         if 0 <= position < len(self.paths):
@@ -277,6 +341,25 @@ class PhotosApplication(Adw.Application):
             if isinstance(win, MainWindow):
                 return win
         return None
+
+    def trash_photo(self, path: str, parent: Gtk.Widget) -> bool:
+        """Move a photo to the Trash, drop it from the index, refresh the grid."""
+        try:
+            Gio.File.new_for_path(path).trash(None)
+        except GLib.Error as exc:
+            err = Adw.AlertDialog(heading="Could not move photo to Trash", body=str(exc.message))
+            err.add_response("ok", "OK")
+            err.present(parent)
+            return False
+        conn = library.open_db(library.default_db_path())
+        try:
+            library.forget_photo(conn, path)
+        finally:
+            conn.close()
+        main = self._find_main_window()
+        if main is not None:
+            main._reload()
+        return True
 
     def do_activate(self):
         """Started from the app menu: show the library grid."""
