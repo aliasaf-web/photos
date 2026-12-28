@@ -70,6 +70,7 @@ class ViewerWindow(Adw.Window):
         self.add_controller(keys)
 
         self._show()
+        self.maximize()
 
     def _show(self):
         path = self.paths[self.index]
@@ -107,7 +108,7 @@ class MainWindow(Adw.ApplicationWindow):
         factory.connect("setup", self._on_setup)
         factory.connect("bind", self._on_bind)
         self.grid = Gtk.GridView(model=Gtk.NoSelection(model=self.store), factory=factory,
-                                 max_columns=20, min_columns=2, single_click_activate=False)
+                                 max_columns=20, min_columns=2, single_click_activate=True)
         self.grid.connect("activate", self._on_activate)
 
         scroller = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True)
