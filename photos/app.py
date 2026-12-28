@@ -155,6 +155,13 @@ class MainWindow(Adw.ApplicationWindow):
         thumb = thumbnail_for(path)
         pic.set_filename(thumb)
 
+    def open_file(self, path: str):
+        """Open one picture in the viewer, with its folder's pictures to browse."""
+        images = library.images_in_folder(os.path.dirname(path))
+        if path not in images:
+            images.append(path)
+        ViewerWindow(self, images, images.index(path)).present()
+
     def _on_activate(self, _grid, position):
         if 0 <= position < len(self.paths):
             ViewerWindow(self, self.paths, position).present()
@@ -200,14 +207,26 @@ class MainWindow(Adw.ApplicationWindow):
 
 class PhotosApplication(Adw.Application):
     def __init__(self):
-        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.HANDLES_OPEN)
         self.set_version(__version__)
 
-    def do_activate(self):
+    def _main_window(self) -> "MainWindow":
         win = self.props.active_window
         if win is None:
             win = MainWindow(self)
+        return win
+
+    def do_activate(self):
+        self._main_window().present()
+
+    def do_open(self, files, n_files, _hint):
+        """Called when a picture is opened from the file manager."""
+        win = self._main_window()
         win.present()
+        for gfile in files[:1]:
+            path = gfile.get_path()
+            if path:
+                win.open_file(path)
 
 
 def run(argv: list[str] | None = None) -> int:

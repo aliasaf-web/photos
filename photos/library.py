@@ -146,3 +146,15 @@ def list_photos(conn: sqlite3.Connection) -> list[str]:
         "SELECT path FROM photos ORDER BY modified_at DESC, name COLLATE NOCASE"
     )
     return [r["path"] for r in rows]
+
+
+def images_in_folder(folder: str | os.PathLike) -> list[str]:
+    """Image files directly in ``folder``, sorted by name (case-insensitive)."""
+    folder = Path(folder)
+    if not folder.is_dir():
+        return []
+    names = [
+        f.name for f in folder.iterdir()
+        if f.is_file() and f.suffix.lower() in IMAGE_EXTENSIONS and not f.name.startswith(".")
+    ]
+    return [str(folder / n) for n in sorted(names, key=str.lower)]

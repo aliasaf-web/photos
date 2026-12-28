@@ -26,6 +26,16 @@ chmod 755 "$stage/usr/bin/photos"
 sed "s|@PHOTOS_BIN@|/usr/bin/photos|" "$here/data/org.local.Photos.desktop.in" \
   > "$stage/usr/share/applications/org.local.Photos.desktop"
 chmod 644 "$stage/usr/share/applications/org.local.Photos.desktop"
+
+cat > "$stage/DEBIAN/postinst" <<'SH'
+#!/bin/sh
+set -e
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database -q /usr/share/applications || true
+fi
+exit 0
+SH
+chmod 755 "$stage/DEBIAN/postinst"
 cp "$here/README.md" "$stage/usr/share/doc/photos/README.md"
 
 cat > "$stage/DEBIAN/control" <<CTL

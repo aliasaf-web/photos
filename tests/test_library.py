@@ -87,5 +87,17 @@ class LibraryTests(unittest.TestCase):
         )
 
 
+class FolderListTests(unittest.TestCase):
+    def test_lists_images_sorted_and_skips_others(self):
+        with tempfile.TemporaryDirectory() as d:
+            for name in ["b.PNG", "a.jpg", "notes.txt", ".hidden.jpg"]:
+                Path(d, name).write_bytes(b"x")
+            names = [Path(p).name for p in library.images_in_folder(d)]
+            self.assertEqual(names, ["a.jpg", "b.PNG"])
+
+    def test_missing_folder_is_empty(self):
+        self.assertEqual(library.images_in_folder("/nonexistent/xyz"), [])
+
+
 if __name__ == "__main__":
     unittest.main()
