@@ -5,9 +5,9 @@ A simple, local desktop photo viewer for Debian 13 (trixie) and the
 
 - Shows the pictures in `~/Pictures` (and sub-folders) as a thumbnail grid.
 - You can add other folders, such as Downloads or an external drive, from the folder button at the top.
-- Click a picture to see it large. Left and Right arrows move between pictures in the same folder, and Escape closes the viewer.
+- Click a picture to see it large. Left and Right arrows move through the grid in display order, and Escape closes the viewer.
 - Move pictures to the Trash: use the trash icon in the viewer, the Delete key, or right-click a thumbnail. You are asked to confirm first, and you can restore photos from the Trash folder.
-- Opening a picture from the file manager (Open With → Photos) shows just that picture.
+- Opening a picture from the file manager (Open With → Photos) opens a viewer with its folder’s pictures. Opening several files lets you browse the selection.
 - Keeps a local index in a SQLite database: `~/.local/share/photos/photos.db`.
 - Thumbnails are cached in `~/.cache/photos/thumbs`.
 - No internet access, no cloud, no accounts.
@@ -17,11 +17,13 @@ Built with Python, GTK 4 and libadwaita, like Tessera's own apps.
 ## Install on Debian 13
 
 Download the latest `.deb` from the
-[releases page](https://github.com/aliasaf-web/photos/releases) and install it:
+[package folder](https://github.com/aliasaf-web/photos/tree/main/releases) and install it:
 
 ```sh
-sudo apt install ./photos_<version>_all.deb
+sudo apt install ./photos_0.1.10_all.deb
 ```
+
+For an upgrade, close Photos first. Install over the existing version to keep your library and folder settings.
 
 The package pulls in what it needs. Open **Photos** from the app menu.
 

@@ -51,7 +51,7 @@ Version: ${version}
 Section: graphics
 Priority: optional
 Architecture: all
-Depends: python3 (>= 3.11), python3-gi, gir1.2-gtk-4.0, gir1.2-adw-1
+Depends: python3 (>= 3.11), python3-gi, gir1.2-gtk-4.0 (>= 4.10), gir1.2-adw-1 (>= 1.5)
 Maintainer: Local build <photos@localhost>
 Description: Simple local photo viewer
  Shows the pictures in your Pictures folder as a thumbnail grid and lets
