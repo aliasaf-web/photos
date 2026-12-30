@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+import sqlite3
 import threading
 from pathlib import Path
 
@@ -12,32 +13,18 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 
-from gi.repository import Adw, Gdk, Gio, GLib, Gtk, GdkPixbuf  # noqa: E402
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
 
 from photos import __version__, library  # noqa: E402
-from photos.thumbs import cached_thumb, prune_thumbnails, thumb_key  # noqa: E402
-from concurrent.futures import ThreadPoolExecutor  # noqa: E402
+from photos.thumbs import cached_thumb, prune_thumbnails, metadata_key  # noqa: E402
+from photos.images import load_image, make_thumbnail
+from photos.jobs import ImageJobs  # noqa: E402
 
 APP_ID = "org.local.Photos"
-THUMB_SIZE = 240
 
 
-def make_thumbnail(path: str) -> str | None:
-    """Return the cached JPEG thumbnail for ``path``, creating it if needed.
-
-    Runs on a worker thread, so it only touches files, never widgets.
-    """
-    out = cached_thumb(path)
-    if out is None:
-        return None
-    if out.exists():
-        return str(out)
-    try:
-        pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, THUMB_SIZE, THUMB_SIZE, True)
-        pixbuf.savev(str(out), "jpeg", ["quality"], ["85"])
-    except GLib.Error:
-        return None  # unreadable or unsupported image
-    return str(out)
+def display_image(picture, image):
+    picture.set_paintable(Gdk.Texture.new_for_pixbuf(image) if image is not None else None)
 
 
 def confirm_trash(parent: Gtk.Widget, name: str, on_yes) -> None:
@@ -68,7 +55,9 @@ class ViewerWindow(Adw.Window):
         parent = app.props.active_window
         if isinstance(parent, MainWindow):
             self.set_transient_for(parent)
-        self.paths = paths
+        self.paths = list(paths)
+        self.loads = ImageJobs(lambda path: load_image(path, 4096), GLib.idle_add, 1)
+        self.connect("close-request", self._closing)
         self.index = index
 
         self.picture = Gtk.Picture(content_fit=Gtk.ContentFit.CONTAIN, hexpand=True, vexpand=True)
@@ -95,20 +84,37 @@ class ViewerWindow(Adw.Window):
 
     def _show(self):
         path = self.paths[self.index]
-        self.picture.set_filename(path)
+        self.picture.set_paintable(None)
+        self.loads.request(path, self.picture, self._loaded)
         name = Path(path).name
         self.title_widget.set_title(name)
         self.title_widget.set_subtitle(f"{self.index + 1} of {len(self.paths)}")
         self.set_title(name)
+
+    def _closing(self, *_):
+        self.loads.close()
+        return False
+
+    def _loaded(self, picture, image):
+        display_image(picture, image)
+        if image is None:
+            self.title_widget.set_subtitle("Could not load this image")
 
     def _confirm_trash(self):
         path = self.paths[self.index]
         confirm_trash(self, Path(path).name, lambda: self._trashed(path))
 
     def _trashed(self, path):
-        if not self.get_application().trash_photo(path, self):
+        if path in self.paths:
+            self.get_application().trash_photo(path, self)
+
+    def discard_photo(self, path):
+        if path not in self.paths:
             return
-        self.paths.remove(path)
+        removed = self.paths.index(path)
+        self.paths.pop(removed)
+        if removed < self.index:
+            self.index -= 1
         if not self.paths:
             self.close()
             return
@@ -140,6 +146,9 @@ class MainWindow(Adw.ApplicationWindow):
         self.db = library.open_db(library.default_db_path())  # main-thread connection (reads)
         self.paths: list[str] = []
         self.scanning = False
+        self.scan_again = False
+        self.closed = False
+        self.connect("close-request", self._closing)
 
         self.store = Gio.ListStore(item_type=Gtk.StringObject)
         factory = Gtk.SignalListItemFactory()
@@ -160,8 +169,8 @@ class MainWindow(Adw.ApplicationWindow):
         self.stack.add_named(scroller, "grid")
         self.stack.add_named(self.empty, "empty")
 
-        self._thumb_pool = ThreadPoolExecutor(max_workers=2)
-        self._pending: set[str] = set()
+        self.thumbnails = ImageJobs(make_thumbnail, GLib.idle_add)
+        factory.connect("unbind", lambda _, item: self.thumbnails.cancel(item.get_child()))
 
         self.spinner = Gtk.Spinner()
         self.refresh_button = Gtk.Button(icon_name="view-refresh-symbolic",
@@ -185,7 +194,6 @@ class MainWindow(Adw.ApplicationWindow):
         view.set_content(self.toasts)
         self.set_content(view)
 
-        self._reload()
         self.rescan()
 
     # --- grid cells -------------------------------------------------------
@@ -219,32 +227,15 @@ class MainWindow(Adw.ApplicationWindow):
         pic = item.get_child()
         pic._path = path
         pic.set_tooltip_text(Path(path).name)
-        cached = cached_thumb(path)
-        if cached is not None and cached.exists():
-            pic.set_filename(str(cached))
-            return
-        pic.set_filename(None)
-        if path not in self._pending:
-            self._pending.add(path)
-            self._thumb_pool.submit(self._make_thumb, path, pic)
+        pic.set_paintable(None)
+        if not self.closed:
+            self.thumbnails.request(path, pic, display_image)
 
-    def _make_thumb(self, path, pic):
-        thumb = make_thumbnail(path)
-        GLib.idle_add(self._apply_thumb, path, pic, thumb)
-
-    def _apply_thumb(self, path, pic, thumb):
-        self._pending.discard(path)
-        # The cell may have been reused for another photo by now.
-        if thumb and getattr(pic, "_path", None) == path:
-            pic.set_filename(thumb)
-        return GLib.SOURCE_REMOVE
-
-    def open_file(self, path: str):
-        """Open one picture in the viewer, with its folder's pictures to browse."""
-        images = library.images_in_folder(os.path.dirname(path))
-        if path not in images:
-            images.append(path)
-        ViewerWindow(self.get_application(), images, images.index(path)).present()
+    def _closing(self, *_):
+        self.closed = True
+        self.thumbnails.close()
+        self.db.close()
+        return False
 
     def _confirm_trash_path(self, path):
         confirm_trash(self, Path(path).name, lambda: self.get_application().trash_photo(path, self))
@@ -254,36 +245,54 @@ class MainWindow(Adw.ApplicationWindow):
             ViewerWindow(self.get_application(), self.paths, position).present()
 
     # --- data -------------------------------------------------------------
-    def _reload(self):
-        self.paths = library.list_photos(self.db)
-        self.store.remove_all()
-        for p in self.paths:
-            self.store.append(Gtk.StringObject.new(p))
+    def _reload(self, paths):
+        self.paths = paths
+        self.store.splice(0, self.store.get_n_items(), [Gtk.StringObject.new(p) for p in paths])
+        self._update_count()
+
+    def discard_photo(self, path):
+        if path in self.paths:
+            position = self.paths.index(path)
+            self.paths.pop(position)
+            self.store.remove(position)
+            self._update_count()
+        if self.scanning:
+            self.scan_again = True
+
+    def _update_count(self):
         n = len(self.paths)
         self.window_title.set_subtitle(f"{n} photo{'s' if n != 1 else ''}")
         self.stack.set_visible_child_name("grid" if n else "empty")
 
     def rescan(self):
         if self.scanning:
+            self.scan_again = True
             return
         self.scanning = True
         self.spinner.start()
         self.refresh_button.set_sensitive(False)
 
         def work():
-            # SQLite connections must not cross threads, so the worker opens its own.
+            paths, message = None, None
             try:
                 conn = library.open_db(library.default_db_path())
                 try:
-                    for root in library.scan_roots(conn):
-                        library.sync_library(conn, root)
-                    keep = {k for k in (thumb_key(p) for p in library.list_photos(conn)) if k}
-                    prune_thumbnails(keep)
+                    paths, found, offline, errors = library.sync_configured(conn)
                 finally:
                     conn.close()
-            except Exception as exc:  # keep the window usable whatever happens
+                if errors:
+                    message = "Some photos could not be read."
+                elif offline:
+                    message = f"Folder unavailable: {offline[0]}"
+                if not offline and not errors:
+                    try:
+                        prune_thumbnails({metadata_key(p, *info) for p, info in found.items()})
+                    except OSError:
+                        pass
+            except Exception as exc:
                 print(f"photos: scan failed: {exc}", file=sys.stderr)
-            GLib.idle_add(self._scan_done)
+                message = "Scan failed. Check the folders and try Refresh."
+            GLib.idle_add(self._scan_done, paths, message)
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -325,7 +334,12 @@ class MainWindow(Adw.ApplicationWindow):
             except GLib.Error:
                 return  # cancelled
             path = folder.get_path()
-            if path and library.add_folder(self.db, path):
+            try:
+                added = path and library.add_folder(self.db, path)
+            except (OSError, sqlite3.Error):
+                self.toasts.add_toast(Adw.Toast(title="Could not add folder. Please retry."))
+                return
+            if added:
                 self.rescan()
                 self.show_folders(dlg)
             else:
@@ -335,15 +349,28 @@ class MainWindow(Adw.ApplicationWindow):
         chooser.select_folder(self, None, done)
 
     def _remove_folder(self, dlg, path):
-        library.remove_folder(self.db, path)
-        self._reload()
+        try:
+            library.remove_folder(self.db, path)
+        except (OSError, sqlite3.Error):
+            self.toasts.add_toast(Adw.Toast(title="Could not remove folder. Please retry."))
+            return
+        self.rescan()
         self.show_folders(dlg)
 
-    def _scan_done(self):
+    def _scan_done(self, paths, message):
+        if self.closed:
+            return False
         self.scanning = False
+        if self.scan_again:
+            self.scan_again = False
+            self.rescan()
+            return False
         self.spinner.stop()
         self.refresh_button.set_sensitive(True)
-        self._reload()
+        if paths is not None:
+            self._reload(paths)
+        if message:
+            self.toasts.add_toast(Adw.Toast(title=message))
         return GLib.SOURCE_REMOVE
 
 
@@ -373,14 +400,21 @@ class PhotosApplication(Adw.Application):
                 thumb.unlink()
             except OSError:
                 pass
-        conn = library.open_db(library.default_db_path())
-        try:
-            library.forget_photo(conn, path)
-        finally:
-            conn.close()
         main = self._find_main_window()
-        if main is not None:
-            main._reload()
+        try:
+            conn = library.open_db(library.default_db_path())
+            try:
+                library.forget_photo(conn, path)
+            finally:
+                conn.close()
+        except (sqlite3.Error, OSError) as exc:
+            print(f"photos: index cleanup failed: {exc}", file=sys.stderr)
+            if main is not None:
+                main.toasts.add_toast(Adw.Toast(title="Photo trashed. Refreshing the index."))
+                main.rescan()
+        for window in list(self.get_windows()):
+            if isinstance(window, (MainWindow, ViewerWindow)):
+                window.discard_photo(path)
         return True
 
     def do_activate(self):
@@ -392,17 +426,18 @@ class PhotosApplication(Adw.Application):
 
     def do_open(self, files, n_files, _hint):
         """Started from the file manager: show only the picture, not the grid."""
-        for gfile in files[:1]:
-            path = gfile.get_path()
-            if path:
-                main = self._find_main_window()
-                if main is not None:
-                    main.open_file(path)
-                else:
-                    images = library.images_in_folder(os.path.dirname(path))
-                    if path not in images:
-                        images.append(path)
-                    ViewerWindow(self, images, images.index(path)).present()
+        paths = list(dict.fromkeys(f.get_path() for f in files if f.get_path()))
+        if not paths:
+            return
+        first = paths[0]
+        if len(paths) == 1:
+            try:
+                paths = library.images_in_folder(os.path.dirname(first))
+            except OSError:
+                paths = []
+            if first not in paths:
+                paths.append(first)
+        ViewerWindow(self, paths, paths.index(first)).present()
 
 
 def run(argv: list[str] | None = None) -> int:

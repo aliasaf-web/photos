@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 import sqlite3
 import time
+import stat
 from pathlib import Path
 
 IMAGE_EXTENSIONS = {
@@ -81,66 +82,83 @@ def migrate(conn: sqlite3.Connection) -> None:
         raise
 
 
-def sync_library(conn: sqlite3.Connection, root: str | os.PathLike) -> dict:
-    """Scan ``root`` recursively and make the index match the folder.
+def _image_name(name):
+    return (not name.startswith(".") and Path(name).suffix.lower() in IMAGE_EXTENSIONS
+            and os.fsencode(name).decode("utf-8", "replace") == name)
 
-    New image files are added, changed ones (size or modified time) are
-    updated, and index rows for files that no longer exist under ``root``
-    are removed. Returns counts of what changed.
-    """
-    root_path = Path(root).expanduser()
-    counts = {"added": 0, "updated": 0, "removed": 0, "total": 0}
-    if not root_path.is_dir():
-        # Folder missing: leave the index alone rather than wiping it.
-        counts["total"] = count_photos(conn)
-        return counts
 
-    root_str = str(root_path.resolve())
-    prefix = root_str.rstrip(os.sep) + os.sep
-    seen: set[str] = set()
-    now = time.time()
-
-    for dirpath, dirnames, filenames in os.walk(root_str):
-        # Skip hidden folders such as .thumbnails or .git.
-        dirnames[:] = [d for d in dirnames if not d.startswith(".")]
-        for filename in filenames:
-            if Path(filename).suffix.lower() not in IMAGE_EXTENSIONS:
+def _collect(root, errors):
+    """Do all potentially slow filesystem work outside a write transaction."""
+    found = {}
+    for directory, dirs, files in os.walk(root, onerror=errors.append):
+        dirs[:] = [d for d in dirs if not d.startswith(".") and
+                   os.fsencode(d).decode("utf-8", "replace") == d]
+        for name in files:
+            if not _image_name(name):
                 continue
-            full = os.path.join(dirpath, filename)
+            path = os.path.join(directory, name)
             try:
-                st = os.stat(full)
-            except OSError:
-                continue  # vanished or unreadable; treat as absent
-            seen.add(full)
-            row = conn.execute(
-                "SELECT size_bytes, modified_at FROM photos WHERE path = ?",
-                (full,),
-            ).fetchone()
-            if row is None:
-                conn.execute(
-                    "INSERT INTO photos (path, name, size_bytes, modified_at, added_at) "
-                    "VALUES (?, ?, ?, ?, ?)",
-                    (full, filename, st.st_size, st.st_mtime, now),
-                )
-                counts["added"] += 1
-            elif row["size_bytes"] != st.st_size or row["modified_at"] != st.st_mtime:
-                conn.execute(
-                    "UPDATE photos SET name = ?, size_bytes = ?, modified_at = ? "
-                    "WHERE path = ?",
-                    (filename, st.st_size, st.st_mtime, full),
-                )
-                counts["updated"] += 1
+                info = os.stat(path)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                errors.append(exc)
+                continue
+            if stat.S_ISREG(info.st_mode):
+                found[path] = (info.st_size, info.st_mtime)
+    return found
 
-    # Remove rows under this root whose files are gone.
-    existing = [r["path"] for r in conn.execute("SELECT path FROM photos")]
-    for path in existing:
-        if path.startswith(prefix) and path not in seen:
-            conn.execute("DELETE FROM photos WHERE path = ?", (path,))
-            counts["removed"] += 1
 
-    conn.commit()
-    counts["total"] = count_photos(conn)
-    return counts
+def _sync(conn, roots, version):
+    found, errors, offline = {}, [], []
+    for root in roots:
+        if not os.path.isdir(root):
+            offline.append(root)
+            continue
+        found.update(_collect(root, errors))
+    previous = {row[0]: (row[1], row[2]) for row in conn.execute(
+        "SELECT path, size_bytes, modified_at FROM photos")}
+    changed = [p for p in found if previous.get(p) != found[p]]
+    added = sum(p not in previous for p in changed)
+    # Preserve the last good index for unavailable or partially readable folders.
+    removed = [p for p in previous.keys() - found.keys()
+               if not errors and any(_is_inside(p, r) for r in roots)
+               and not any(_is_inside(p, r) for r in offline)]
+    now = time.time()
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        # Folder edits and Trash use another connection. Never publish a stale walk.
+        if conn.execute("PRAGMA data_version").fetchone()[0] != version:
+            return None
+        conn.executemany(
+            "INSERT INTO photos(path,name,size_bytes,modified_at,added_at) VALUES(?,?,?,?,?) "
+            "ON CONFLICT(path) DO UPDATE SET size_bytes=excluded.size_bytes, "
+            "modified_at=excluded.modified_at",
+            ((p, os.path.basename(p), *found[p], now) for p in changed))
+        conn.executemany("DELETE FROM photos WHERE path=?", ((p,) for p in removed))
+    counts = dict(added=added, updated=len(changed)-added, removed=len(removed),
+                  total=count_photos(conn))
+    return counts, found, offline, errors
+
+
+def sync_library(conn: sqlite3.Connection, root: str | os.PathLike) -> dict:
+    """Synchronize one folder, leaving unrelated index entries alone."""
+    while True:
+        version = conn.execute("PRAGMA data_version").fetchone()[0]
+        result = _sync(conn, [_normalise(root)], version)
+        if result is not None:
+            return result[0]
+
+
+def sync_configured(conn):
+    """Return only currently available photos and retry if the library changed."""
+    while True:
+        version = conn.execute("PRAGMA data_version").fetchone()[0]
+        roots = list(dict.fromkeys(_normalise(r) for r in scan_roots(conn)))
+        result = _sync(conn, roots, version)
+        if result is not None:
+            _, found, offline, errors = result
+            return [p for p in list_photos(conn) if p in found], found, offline, errors
 
 
 def count_photos(conn: sqlite3.Connection) -> int:
@@ -190,12 +208,13 @@ def add_folder(conn: sqlite3.Connection, path: str | os.PathLike) -> bool:
 def remove_folder(conn: sqlite3.Connection, path: str | os.PathLike) -> None:
     """Remove an extra folder and drop its photos from the index (files are untouched)."""
     folder = _normalise(path)
-    conn.execute("DELETE FROM folders WHERE path = ?", (folder,))
-    conn.execute(
-        "DELETE FROM photos WHERE substr(path, 1, ?) = ?",
-        (len(folder.rstrip(os.sep) + os.sep), folder.rstrip(os.sep) + os.sep),
-    )
-    conn.commit()
+    with conn:
+        if not conn.execute("DELETE FROM folders WHERE path = ?", (folder,)).rowcount:
+            return
+        keep = [_normalise(r) for r in scan_roots(conn)]
+        remove = [(p,) for p in list_photos(conn) if _is_inside(p, folder)
+                  and not any(_is_inside(p, r) for r in keep)]
+        conn.executemany("DELETE FROM photos WHERE path = ?", remove)
 
 
 def images_in_folder(folder: str | os.PathLike) -> list[str]:
@@ -205,7 +224,7 @@ def images_in_folder(folder: str | os.PathLike) -> list[str]:
         return []
     names = [
         f.name for f in folder.iterdir()
-        if f.is_file() and f.suffix.lower() in IMAGE_EXTENSIONS and not f.name.startswith(".")
+        if _image_name(f.name) and f.is_file()
     ]
     return [str(folder / n) for n in sorted(names, key=str.lower)]
 

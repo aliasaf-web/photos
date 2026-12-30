@@ -24,7 +24,12 @@ def thumb_key(path: str | os.PathLike) -> str | None:
         st = os.stat(path)
     except OSError:
         return None
-    return hashlib.sha1(f"{path}|{st.st_size}|{st.st_mtime}".encode()).hexdigest()
+    return metadata_key(path, st.st_size, st.st_mtime)
+
+
+def metadata_key(path, size, modified):
+    # New namespace for orientation-corrected previews.
+    return hashlib.sha1(f"v2|{path}|{size}|{modified}".encode()).hexdigest()
 
 
 def cached_thumb(path: str | os.PathLike) -> Path | None:
@@ -32,7 +37,10 @@ def cached_thumb(path: str | os.PathLike) -> Path | None:
     key = thumb_key(path)
     if key is None:
         return None
-    return thumb_cache_dir() / f"{key}.jpg"
+    try:
+        return thumb_cache_dir() / f"{key}.jpg"
+    except OSError:
+        return None
 
 
 def prune_thumbnails(keep_keys: set[str]) -> int:

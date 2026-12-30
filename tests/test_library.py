@@ -1,3 +1,4 @@
+import contextlib
 import os
 import sqlite3
 import tempfile
@@ -72,7 +73,7 @@ class LibraryTests(unittest.TestCase):
     def test_database_survives_reopen_and_is_plain_sqlite(self):
         library.sync_library(self.conn, self.pictures)
         self.conn.close()
-        with sqlite3.connect(self.db_path) as raw:
+        with contextlib.closing(sqlite3.connect(self.db_path)) as raw:
             n = raw.execute("SELECT COUNT(*) FROM photos").fetchone()[0]
         self.assertEqual(n, 3)
         self.conn = library.open_db(self.db_path)
